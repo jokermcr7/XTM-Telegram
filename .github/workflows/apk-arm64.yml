@@ -1,6 +1,6 @@
 name: Build XTM ARM64 APK
 
-on:
+"on":
   workflow_dispatch:
 
 permissions:
