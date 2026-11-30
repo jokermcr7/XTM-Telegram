@@ -1,0 +1,127 @@
+name: Build XTM ARM64 APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xtm-arm64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ARM64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config --global user.email ci@xtmself
+          git config --global user.name 'XTM Build'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Setup Java
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android worktree
+        run: bun run setup -- --ci --pluginless
+
+      - name: Disable Firebase Google Services
+        run: |
+          sed -i "/apply plugin: .com.google.gms.google-services./d" worktree-pluginless/TMessagesProj/build.gradle worktree-pluginless/TMessagesProj_App/build.gradle
+
+      - name: Compute build version
+        id: info
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          INU_DAY_STATE: ''
+          INU_TRACK_STATE: ''
+          PRERELEASE: 'false'
+        run: bun run tsx assets/release/version.ts
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c
+        with:
+          cache-cleanup: always
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd
+        with:
+          packages: |
+            platforms;android-36
+            build-tools;36.0.0
+            cmake;3.31.6
+            ndk;27.2.12479018
+
+      - name: Install Rust Android tools
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal --component rustfmt
+          rustup default 1.99.1
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked --force
+
+      - name: Install wallet engine Rust target
+        working-directory: worktree-pluginless/TMessagesProj/jni/gram-wallet
+        run: rustup target add aarch64-linux-android
+
+      - name: Build release APK
+        working-directory: worktree-pluginless
+        env:
+          COMMIT_ID: ${{ github.sha }}
+          INU_BUILD: ${{ steps.info.outputs.ver-code }}
+          INU_BUILD_TYPE: release
+          ABI_FILTERS: arm64-v8a
+        run: |
+          ./gradlew --no-daemon :TMessagesProj_App:assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp TMessagesProj_App/build/outputs/apk/release/app.apk "$GITHUB_WORKSPACE/out/unsigned.apk"
+
+      - name: Sign APK
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+        run: |
+          STORE_PASS="$(openssl rand -hex 24)"
+          echo "STORE_PASS=$STORE_PASS" >> "$GITHUB_ENV"
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/xtm-build.jks" \
+            -storetype JKS \
+            -storepass "$STORE_PASS" \
+            -keypass "$STORE_PASS" \
+            -alias xtm-build \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=XTM Telegram Build"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$RUNNER_TEMP/xtm-build.jks" \
+            --ks-pass env:STORE_PASS \
+            --key-pass env:STORE_PASS \
+            --out "$GITHUB_WORKSPACE/out/XTM-Telegram-arm64.apk" \
+            "$GITHUB_WORKSPACE/out/unsigned.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify \
+            "$GITHUB_WORKSPACE/out/XTM-Telegram-arm64.apk"
+          rm -f "$GITHUB_WORKSPACE/out/unsigned.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: XTM-Telegram-ARM64
+          path: out/XTM-Telegram-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
